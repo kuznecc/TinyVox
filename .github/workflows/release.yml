@@ -1,0 +1,59 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the tagged commit and release history
+        run: |
+          git init --quiet
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --tags origin main
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+
+      - name: Test and build the Apple Silicon DMG
+        run: |
+          test "$(uname -m)" = arm64
+          version=${GITHUB_REF_NAME#v}
+          test "$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tinyvox") | .version')" = "$version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' assets/Info.plist)" = "$version"
+          cargo test --locked --target aarch64-apple-darwin
+          scripts/release.sh
+          test "$(lipo -archs dist/TinyVox.app/Contents/MacOS/tinyvox)" = arm64
+          hdiutil verify dist/TinyVox.dmg
+
+      - name: Write release notes from Git history
+        run: |
+          previous_tag=$(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*' --exclude '*-*' --exclude '*+*' HEAD^ 2>/dev/null || true)
+          range=HEAD
+          if [[ -n "$previous_tag" ]]; then
+            range="$previous_tag..HEAD"
+          fi
+          {
+            printf '%s\n\n' 'macOS 13 or later · Apple Silicon only (M1 and newer).'
+            printf '%s\n\n' '### Commits'
+            git log --reverse --format="- [\`%h\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/%H) %s" "$range"
+          } > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/TinyVox.dmg \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" --latest

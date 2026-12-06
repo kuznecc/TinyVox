@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 export MACOSX_DEPLOYMENT_TARGET=13.0
-cargo build --release --target aarch64-apple-darwin
+cargo build --locked --release --target aarch64-apple-darwin
 
 app=dist/TinyVox.app
 res=$app/Contents/Resources
