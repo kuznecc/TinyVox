@@ -15,6 +15,8 @@
   <img src="docs/island.png" width="760" alt="The TinyVox island under the notch, showing words as they are spoken">
 </p>
 
+> **Hold-only fork** of [Eugene Surkov's TinyVox](https://github.com/esurkov1/TinyVox), modified on 2026-12-06 to remove tap-to-record.
+
 > **Need it on a server?** [**TinyVox Server**](https://github.com/esurkov1/tinyvox-server) is the same engine behind HTTP: send an audio or video file, get its text with a timestamp for every word. One Docker image, 20 languages, still fully offline.
 
 ## Why TinyVox
@@ -31,7 +33,7 @@
 
 Requires **macOS 13 or later** on **Apple Silicon** (M1 or newer).
 
-1. Download `TinyVox.dmg` from the [latest release](https://github.com/esurkov1/TinyVox/releases/latest) and drag TinyVox into **Applications**.
+1. Download `TinyVox.dmg` from the [latest release](https://github.com/kuznecc/TinyVox/releases/latest) and drag TinyVox into **Applications**.
 2. Open it. TinyVox isn't signed with a paid Apple Developer ID, so macOS blocks the first launch: open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
 3. Pick a speech model in the window that appears. It downloads once and then works offline.
 4. Allow **Accessibility** (to read the dictation key and paste text) and **Microphone** (asked on your first dictation).
@@ -43,7 +45,7 @@ TinyVox adds itself to your login items on first launch from Applications, so it
 | Action | What happens |
 |---|---|
 | **Hold** right ⌥ Option, speak, **release** | Your words are pasted into the focused field |
-| **Tap** the key | Hands-free: keep talking, tap again to finish |
+| **Tap** the key | Nothing happens |
 | **Esc** while dictating | Cancel. The Esc doesn't reach the app underneath |
 
 Dictation starts once the key has been held for 0.18 s with no other key pressed, so shortcuts like ⌥-letter or ⌘C never switch the microphone on.
@@ -88,7 +90,7 @@ The list in the app is read live from the TinyASR repository, so new models show
 You need an Apple Silicon Mac with macOS 13+, the Xcode Command Line Tools (`xcode-select --install`) and Rust 1.88+ ([rustup](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/esurkov1/TinyVox.git
+git clone https://github.com/kuznecc/TinyVox.git
 cd TinyVox
 scripts/bundle.sh       # → dist/TinyVox.app
 scripts/release.sh      # → dist/TinyVox.dmg

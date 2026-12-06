@@ -60,8 +60,6 @@ const DAMP: f64 = 30.0;
 pub enum Mode {
     /// Holding the key.
     Rec,
-    /// Hands-free (after a short tap).
-    Locked,
     /// Final pass after the key went up.
     Busy,
     /// A model downloading: the line names it, a bar below fills, the right wing shows the percentage.
@@ -175,7 +173,7 @@ pub fn show(mode: Mode) {
         s.stable.clear();
         s.tail.clear();
         // Dictation opens with its line already down, a faint prompt in it.
-        s.line = matches!(mode, Mode::Rec | Mode::Locked).then(|| faint(PLACEHOLDER));
+        s.line = (mode == Mode::Rec).then(|| faint(PLACEHOLDER));
         s.text_x = 0.0;
         if let Some(n) = notch {
             // Grows out of the notch.
@@ -453,8 +451,6 @@ fn island_path(l: f64, r: f64, top: f64, b: f64, rad: f64) -> Retained<NSBezierP
 fn draw_bars(s: &State, x0: f64, cy: f64) {
     const SHAPE: [f64; BAR_N] = [0.5, 0.8, 1.0, 0.8, 0.5];
     let color = match s.mode {
-        // Hands-free: the system's "microphone in use" orange.
-        Mode::Locked => NSColor::systemOrangeColor(),
         Mode::Busy | Mode::Download => NSColor::colorWithWhite_alpha(1.0, 0.5),
         _ => NSColor::whiteColor(),
     };

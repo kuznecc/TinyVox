@@ -63,7 +63,7 @@ impl Tray {
         menu.setAutoenablesItems(false);
         let hint = label(mtm, "");
         menu.addItem(&hint);
-        menu.addItem(&label(mtm, "Tap: hands-free · Esc: cancel"));
+        menu.addItem(&label(mtm, "Esc: cancel"));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let key_menu = NSMenu::new(mtm);
         key_menu.setAutoenablesItems(false);

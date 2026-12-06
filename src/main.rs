@@ -1,5 +1,5 @@
 //! TinyVox: hold the trigger key (right Option unless chosen otherwise), speak, let go: the text lands in the focused
-//! field. A short tap starts hands-free dictation (tap again to finish), Esc cancels.
+//! field. A short tap does nothing; Esc cancels dictation.
 //! Speech models come from the tinyasr repository: picked on first launch (or in the menu), downloaded once.
 
 mod alloc;
@@ -33,8 +33,6 @@ use tray::Tray;
 #[global_allocator]
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
-/// A press shorter than this is a tap: hands-free mode.
-const TAP: Duration = Duration::from_millis(300);
 /// Held this long with no other key, the trigger starts a dictation: a shortcut (⌘C, ⌥-letters) never opens the
 /// microphone or the island. Speech starts later than this anyway.
 const START_DELAY: Duration = Duration::from_millis(180);
@@ -46,9 +44,27 @@ enum Phase {
     Idle,
     /// Trigger down, not yet START_DELAY.
     Pending(Instant),
-    Holding(Instant),
-    Locked,
+    Holding,
     Finishing,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    Arm,
+    Stop,
+    Cancel,
+}
+
+impl Phase {
+    fn key_action(self, key: Key) -> Option<KeyAction> {
+        match (self, key) {
+            (Self::Idle, Key::Down) => Some(KeyAction::Arm),
+            (Self::Pending(_), Key::Up | Key::Other | Key::Esc) => Some(KeyAction::Cancel),
+            (Self::Holding, Key::Up) => Some(KeyAction::Stop),
+            (Self::Holding, Key::Esc | Key::Other) => Some(KeyAction::Cancel),
+            _ => None,
+        }
+    }
 }
 
 struct App {
@@ -124,29 +140,22 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 }
 
 fn on_key(key: Key) {
-    with_app(|a| match (a.phase, key) {
-        (Phase::Idle, Key::Down) => {
+    with_app(|a| match a.phase.key_action(key) {
+        Some(KeyAction::Arm) => {
             let t0 = Instant::now();
             a.phase = Phase::Pending(t0);
             let when = DispatchTime::try_from(START_DELAY).unwrap();
             let _ = DispatchQueue::main().after(when, move || {
                 with_app(|a| {
                     if a.phase == Phase::Pending(t0) {
-                        a.start(t0);
+                        a.start();
                     }
                 })
             });
         }
-        // A tap: hands-free.
-        (Phase::Pending(t0), Key::Up) => {
-            a.start(t0);
-            a.lock();
-        }
-        (Phase::Pending(_), Key::Other | Key::Esc) => a.phase = Phase::Idle,
-        (Phase::Holding(t0), Key::Up) if t0.elapsed() < TAP => a.lock(),
-        (Phase::Holding(_), Key::Up) | (Phase::Locked, Key::Down) => a.stop(),
-        (Phase::Holding(_) | Phase::Locked, Key::Esc) | (Phase::Holding(_), Key::Other) => a.cancel(),
-        _ => {}
+        Some(KeyAction::Stop) => a.stop(),
+        Some(KeyAction::Cancel) => a.cancel(),
+        None => {}
     });
 }
 
@@ -286,8 +295,7 @@ impl App {
         );
     }
 
-    /// `t0`: when the trigger went down.
-    fn start(&mut self, t0: Instant) {
+    fn start(&mut self) {
         self.phase = Phase::Idle;
         if self.model.is_none() {
             let msg = match &self.downloading {
@@ -302,7 +310,7 @@ impl App {
         match audio::Mic::start(self.engine.clone()) {
             Ok(mic) => {
                 self.mic = Some(mic);
-                self.phase = Phase::Holding(t0);
+                self.phase = Phase::Holding;
                 hotkey::set_dictating(true);
                 hud::show(Mode::Rec);
                 self.tray.set_recording(true);
@@ -312,14 +320,6 @@ impl App {
                 let _ = self.engine.send(Cmd::Cancel);
                 hud::error(&e);
             }
-        }
-    }
-
-    /// Hands-free: recording goes on after the key is up.
-    fn lock(&mut self) {
-        if self.phase != Phase::Idle {
-            self.phase = Phase::Locked;
-            hud::set_mode(Mode::Locked);
         }
     }
 
@@ -336,7 +336,7 @@ impl App {
         match self.phase {
             Phase::Idle => return,
             Phase::Pending(_) => {
-                self.phase = Phase::Idle;
+                self.close();
                 return;
             }
             _ => {}
@@ -380,4 +380,37 @@ fn on_downloaded(name: String, r: Result<(), String>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instant, Key, KeyAction, Phase};
+
+    #[test]
+    fn press_arms_and_release_before_start_disarms() {
+        assert_eq!(Phase::Idle.key_action(Key::Down), Some(KeyAction::Arm));
+        assert_eq!(Phase::Pending(Instant::now()).key_action(Key::Up), Some(KeyAction::Cancel));
+        assert_eq!(Phase::Idle.key_action(Key::Up), None);
+    }
+
+    #[test]
+    fn release_during_recording_always_finishes() {
+        assert_eq!(Phase::Holding.key_action(Key::Up), Some(KeyAction::Stop));
+        assert_eq!(Phase::Holding.key_action(Key::Down), None);
+    }
+
+    #[test]
+    fn escape_and_other_keys_cancel() {
+        for phase in [Phase::Pending(Instant::now()), Phase::Holding] {
+            assert_eq!(phase.key_action(Key::Esc), Some(KeyAction::Cancel));
+            assert_eq!(phase.key_action(Key::Other), Some(KeyAction::Cancel));
+        }
+    }
+
+    #[test]
+    fn key_events_do_not_interrupt_the_final_pass() {
+        for key in [Key::Down, Key::Up, Key::Esc, Key::Other] {
+            assert_eq!(Phase::Finishing.key_action(key), None);
+        }
+    }
 }

@@ -13,6 +13,7 @@ mkdir -p "$app/Contents/MacOS" "$res"
 cp target/aarch64-apple-darwin/release/tinyvox "$app/Contents/MacOS/tinyvox"
 cp assets/Info.plist "$app/Contents/Info.plist"
 cp assets/AppIcon.icns "$res/AppIcon.icns"
+cp LICENSE "$res/LICENSE"
 
 # Silero VAD (MIT) ships inside the app; speech models are downloaded by the app itself. Fetched once from the
 # tinyasr commit vendored in vendor/tinyasr, and checked.
