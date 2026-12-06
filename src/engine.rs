@@ -8,11 +8,13 @@ use tinyasr::{Event, Models, Options, Session, Word};
 
 const THREADS: usize = 4;
 const BEAM: usize = 4;
+/// At most about a 5% difference in geometric mean token probability.
+const LANGUAGE_SCORE_BONUS: f32 = 0.05;
 
 pub enum Cmd {
-    /// Load a TinyASR model (.tzf).
-    Load(PathBuf),
-    Start(u64),
+    /// Load a TinyASR model (.tzf), with a request id for matching the result.
+    Load { id: u64, model: PathBuf },
+    Start { id: u64, preferred_language: Option<String> },
     Audio(Vec<f32>),
     Stop,
     Cancel,
@@ -23,8 +25,10 @@ pub enum Out {
     Live { id: u64, stable: String, tail: String },
     /// Also when a recording could not run (no model loaded): the main thread then just closes it.
     Final { id: u64, text: String },
+    /// Language codes from the loaded model file, not its name in the catalog.
+    Loaded { id: u64, languages: Vec<String> },
     /// A model file that does not load (e.g. a broken download).
-    Failed { model: PathBuf, error: String },
+    Failed { id: u64, model: PathBuf, error: String },
 }
 
 pub fn start(vad: PathBuf, out: impl Fn(Out) + Send + 'static) -> Sender<Cmd> {
@@ -91,7 +95,7 @@ impl Drop for Mapped {
 
 fn new_session(m: &Models) -> Session<'_> {
     let t0 = Instant::now();
-    // No language hints: TinyASR considers all of the model's languages.
+    // Always allow all of the model's languages, even when one gets a score bonus.
     Session::new(
         m,
         &[],
@@ -115,15 +119,19 @@ fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
             },
         };
         match cmd {
-            Cmd::Load(model) => {
+            Cmd::Load { id, model } => {
                 drop(loaded.take()); // free the old model first
                 match load(&model, vad) {
-                    Ok(m) => loaded = Some(m),
-                    Err(error) => out(Out::Failed { model, error }),
+                    Ok(m) => {
+                        let languages = m.langs().into_iter().map(str::to_owned).collect();
+                        loaded = Some(m);
+                        out(Out::Loaded { id, languages });
+                    }
+                    Err(error) => out(Out::Failed { id, model, error }),
                 }
             }
-            Cmd::Start(id) => match &loaded {
-                Some(m) => next = record(m, id, rx, out),
+            Cmd::Start { id, preferred_language } => match &loaded {
+                Some(m) => next = record(m, id, preferred_language.as_deref(), rx, out),
                 None => out(Out::Final { id, text: String::new() }),
             },
             Cmd::Audio(_) | Cmd::Stop | Cmd::Cancel => {}
@@ -132,8 +140,13 @@ fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
 }
 
 /// One recording. Returns a command that ended it early (the main thread cancels before sending those).
-fn record(models: &Models, id: u64, rx: &Receiver<Cmd>, out: &impl Fn(Out)) -> Option<Cmd> {
+fn record(
+    models: &Models, id: u64, preferred_language: Option<&str>, rx: &Receiver<Cmd>, out: &impl Fn(Out),
+) -> Option<Cmd> {
     let mut s = new_session(models);
+    if let Some(code) = preferred_language {
+        s.prefer_language(code, LANGUAGE_SCORE_BONUS);
+    }
     let mut text = Transcript::default();
     let mut pending: Option<Cmd> = None;
     loop {
@@ -166,7 +179,7 @@ fn record(models: &Models, id: u64, rx: &Receiver<Cmd>, out: &impl Fn(Out)) -> O
                 return None;
             }
             Cmd::Cancel => return None,
-            c @ (Cmd::Start(_) | Cmd::Load(_)) => return Some(c),
+            c @ (Cmd::Start { .. } | Cmd::Load { .. }) => return Some(c),
         }
     }
 }

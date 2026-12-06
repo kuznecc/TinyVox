@@ -144,7 +144,7 @@ impl Transcription<'_> {
                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false), Some(self.lang), map),
                 None => {
                     let (x, map) = compress(&self.audio[a * FR as usize..b * FR as usize], &self.vf[a..b], a as i64);
-                    let (tk, picked) = self.m.full(&x, &self.langs, self.beam, false);
+                    let (tk, picked) = self.m.full(&x, &self.langs, self.beam, false, None);
                     (tk, picked, map)
                 }
             };

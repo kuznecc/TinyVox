@@ -75,6 +75,7 @@ struct App {
     tray: Tray,
     /// The model loaded (or loading).
     model: Option<String>,
+    model_load_id: u64,
     downloading: Option<String>,
     /// Downloaded during a dictation: loaded once it ends.
     pending: Option<String>,
@@ -102,6 +103,7 @@ fn main() {
         engine,
         tray: Tray::new(mtm, local.clone(), Tray::saved_trigger()),
         model: None,
+        model_load_id: 0,
         downloading: None,
         pending: None,
         offline_shown: false,
@@ -167,6 +169,10 @@ pub fn on_pick_key(t: Trigger) {
     });
 }
 
+pub fn on_pick_language(i: usize) {
+    with_app(|a| a.tray.pick_language(i));
+}
+
 fn on_engine(out: Out) {
     with_app(|a| match out {
         Out::Live { id, stable, tail } if id == a.id && a.phase != Phase::Idle => hud::set_text(&stable, &tail),
@@ -177,7 +183,8 @@ fn on_engine(out: Out) {
                 paste::paste(&text);
             }
         }
-        Out::Failed { model, error } => {
+        Out::Loaded { id, languages } if id == a.model_load_id => a.tray.set_languages(languages),
+        Out::Failed { id, model, error } if id == a.model_load_id => {
             eprintln!("tinyvox: {}: {error}", model.display());
             let _ = std::fs::remove_file(&model);
             if let Some(name) = model.file_stem().and_then(|s| s.to_str()) {
@@ -273,7 +280,8 @@ impl App {
     fn load(&mut self, name: &str) {
         self.model = Some(name.to_string());
         self.tray.set_model(Some(name));
-        let _ = self.engine.send(Cmd::Load(models::path(name)));
+        self.model_load_id += 1;
+        let _ = self.engine.send(Cmd::Load { id: self.model_load_id, model: models::path(name) });
     }
 
     fn download(&mut self, e: Entry) {
@@ -306,7 +314,10 @@ impl App {
             return;
         }
         self.id += 1;
-        let _ = self.engine.send(Cmd::Start(self.id));
+        let _ = self.engine.send(Cmd::Start {
+            id: self.id,
+            preferred_language: self.tray.preferred_language().map(str::to_owned),
+        });
         match audio::Mic::start(self.engine.clone()) {
             Ok(mic) => {
                 self.mic = Some(mic);

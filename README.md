@@ -54,6 +54,7 @@ The waveform icon in the menu bar holds everything else:
 
 - **Key**: right or left ⌥ Option, right or left ⌘ Command, ⌃ Control, or Fn.
 - **Model**: your downloaded models, and the ones you can still download, with their sizes.
+- **Preferred language**: optional tiebreaker among the selected model's languages.
 - **About TinyVox**: version, license and a link to this repository.
 
 > If you choose **Fn**, set **System Settings → Keyboard → Press 🌐 key to** → **Do Nothing**, or macOS will open the emoji picker along with every dictation.
@@ -76,7 +77,7 @@ The waveform icon in the menu bar holds everything else:
 
 The list in the app is read live from the TinyASR repository, so new models show up without an update. Word error rates for each language are in the [TinyASR README](https://github.com/dkaraush/tinyasr#models).
 
-**How the language is chosen.** TinyVox uses all languages supported by the selected model, with no preference from macOS. On each full-context re-decode, TinyASR picks the transcript it scores highest. Each additional language costs another pass, and similar languages can still be confused.
+**How the language is chosen.** TinyVox uses all languages supported by the selected model, with no preference from macOS. In the menu bar, **Preferred language** defaults to **None**. Choose a language to give it an edge when TinyASR's scores are close, without turning off any other language. Changes apply to the next dictation and are remembered separately for each model. Each additional language costs another pass, and similar languages can still be confused.
 
 ## Offline and private
 
@@ -122,7 +123,7 @@ TinyASR streams a Zipformer2 transducer while you speak. It re-decodes the open 
 | `src/models.rs` | Model catalog from GitHub, download and unpacking (system `curl` and `gunzip`) |
 | `src/tray.rs` | Menu bar icon and menu, preferences, About |
 | `src/login.rs` | Login item on first launch |
-| `vendor/tinyasr` | TinyASR source at commit [`5144cc9`](https://github.com/dkaraush/tinyasr/tree/5144cc9dc6251fc6f451d59f3431e1664ab07fc3), unchanged, without models |
+| `vendor/tinyasr` | TinyASR source based on [`5144cc9`](https://github.com/dkaraush/tinyasr/tree/5144cc9dc6251fc6f451d59f3431e1664ab07fc3), with an opt-in language scoring bonus, without models |
 
 ## Limitations
 

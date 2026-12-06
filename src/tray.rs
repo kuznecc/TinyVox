@@ -1,5 +1,5 @@
-//! Menu bar icon and its menu: the trigger key, about, downloaded models, models to download from the tinyasr repository, quit. The
-//! choices persist in NSUserDefaults.
+//! Menu bar icon and its menu: trigger key, speech model, preferred language, about and quit.
+//! The choices persist in NSUserDefaults.
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
@@ -25,10 +25,13 @@ pub struct Tray {
     hint: Retained<NSMenuItem>,
     key_menu: Retained<NSMenu>,
     model_menu: Retained<NSMenu>,
+    language_menu: Retained<NSMenu>,
     target: Retained<Target>,
     pub models: Vec<Model>,
     current: Option<String>,
     downloading: Option<String>,
+    languages: Vec<String>,
+    preferred_language: Option<String>,
 }
 
 define_class!(
@@ -40,6 +43,11 @@ define_class!(
         #[unsafe(method(pickModel:))]
         fn pick_model(&self, item: &NSMenuItem) {
             crate::on_pick_model(item.tag() as usize);
+        }
+
+        #[unsafe(method(pickLanguage:))]
+        fn pick_language(&self, item: &NSMenuItem) {
+            crate::on_pick_language(item.tag() as usize);
         }
 
         #[unsafe(method(pickKey:))]
@@ -74,6 +82,9 @@ impl Tray {
         let model_menu = NSMenu::new(mtm);
         model_menu.setAutoenablesItems(false);
         menu.addItem(&submenu(mtm, "Model", &model_menu));
+        let language_menu = NSMenu::new(mtm);
+        language_menu.setAutoenablesItems(false);
+        menu.addItem(&submenu(mtm, "Preferred language", &language_menu));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&choice(mtm, "About TinyVox", 0, sel!(about:), &target));
         let quit = unsafe {
@@ -88,10 +99,14 @@ impl Tray {
         item.setMenu(Some(&menu));
 
         let models = local.into_iter().map(|name| Model { name, local: true, entry: None }).collect();
-        let tray = Tray { item, hint, key_menu, model_menu, target, models, current: None, downloading: None };
+        let tray = Tray {
+            item, hint, key_menu, model_menu, language_menu, target, models,
+            current: None, downloading: None, languages: Vec::new(), preferred_language: None,
+        };
         tray.set_recording(false);
         tray.set_trigger(trigger);
         tray.rebuild();
+        tray.rebuild_languages();
         tray
     }
 
@@ -138,10 +153,61 @@ impl Tray {
 
     pub fn set_model(&mut self, name: Option<&str>) {
         self.current = name.map(String::from);
-        if let Some(n) = name {
+        self.languages.clear();
+        self.preferred_language = name.and_then(|n| {
             save("model", n);
-        }
+            defaults().stringForKey(&NSString::from_str(&language_key(n))).map(|s| s.to_string())
+        });
         self.rebuild();
+        self.rebuild_languages();
+    }
+
+    pub fn set_languages(&mut self, languages: Vec<String>) {
+        self.preferred_language = self.preferred_language.take().filter(|c| languages.contains(c));
+        self.languages = languages;
+        self.rebuild_languages();
+    }
+
+    pub fn preferred_language(&self) -> Option<&str> {
+        self.preferred_language.as_deref()
+    }
+
+    pub fn pick_language(&mut self, i: usize) {
+        let Some(model) = self.current.as_deref().filter(|_| !self.languages.is_empty()) else { return };
+        let key = language_key(model);
+        self.preferred_language = if i == 0 {
+            defaults().removeObjectForKey(&NSString::from_str(&key));
+            None
+        } else {
+            let Some(code) = self.languages.get(i - 1) else { return };
+            save(&key, code);
+            Some(code.clone())
+        };
+        self.rebuild_languages();
+    }
+
+    fn rebuild_languages(&self) {
+        let mtm = MainThreadMarker::new().unwrap();
+        let menu = &self.language_menu;
+        menu.removeAllItems();
+        if self.languages.is_empty() {
+            let message = if self.current.is_some() { "Loading model…" } else { "Choose a model first" };
+            menu.addItem(&label(mtm, message));
+            return;
+        }
+
+        let none = choice(mtm, "None", 0, sel!(pickLanguage:), &self.target);
+        if self.preferred_language.is_none() {
+            none.setState(NSControlStateValueOn);
+        }
+        menu.addItem(&none);
+        for (i, code) in self.languages.iter().enumerate() {
+            let item = choice(mtm, &language_title(code), i + 1, sel!(pickLanguage:), &self.target);
+            if self.preferred_language.as_ref() == Some(code) {
+                item.setState(NSControlStateValueOn);
+            }
+            menu.addItem(&item);
+        }
     }
 
     /// Among `names`: the saved model, else the first.
@@ -222,6 +288,17 @@ fn about() {
 /// "en-ru-uk" -> "English · Russian · Ukrainian".
 pub fn title(name: &str) -> String {
     name.split('-').map(lang_name).collect::<Vec<_>>().join(" · ")
+}
+
+fn language_title(code: &str) -> String {
+    match code.split_once(['-', '_']) {
+        Some((base, variant)) => format!("{} ({variant})", lang_name(base)),
+        None => lang_name(code).to_owned(),
+    }
+}
+
+fn language_key(model: &str) -> String {
+    format!("preferred-language.{model}")
 }
 
 fn defaults() -> Retained<NSUserDefaults> {

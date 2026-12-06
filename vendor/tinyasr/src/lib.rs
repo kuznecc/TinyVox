@@ -54,6 +54,8 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::model::Token;
+
 pub use file::Transcription;
 pub use session::Session;
 pub use vad::{Vad, VadState};
@@ -116,6 +118,12 @@ pub struct Files<'a> {
     pub vad: &'a [u8],
 }
 
+#[derive(Clone, Copy)]
+struct LanguagePreference {
+    lang: usize,
+    score_bonus: f32,
+}
+
 /// The loaded models; read-only, so one instance can serve several sessions.
 pub struct Models {
     asr: model::Model,
@@ -175,29 +183,76 @@ impl Models {
         (self.asr.chunk * 20) as u32
     }
 
-    /// The full-context pass in the one of `langs` the model is most sure of (mean token log-probability): (tokens,
-    /// that language; None if it wrote nothing). `serial_dec`: as `model::Model::full`.
-    fn full(&self, x: &[f32], langs: &[usize], beam: usize, serial_dec: bool) -> (Vec<crate::model::Token>, Option<usize>) {
+    /// The full-context pass in the best-scoring language: (tokens, language; None in multilingual mode if no tokens).
+    /// `serial_dec`: as `model::Model::full`.
+    fn full(
+        &self, x: &[f32], langs: &[usize], beam: usize, serial_dec: bool, preference: Option<LanguagePreference>,
+    ) -> (Vec<Token>, Option<usize>) {
         if let [l] = langs {
             return (self.asr.full(x, *l, beam, serial_dec), Some(*l));
         }
-        let mut best: Option<(f32, Vec<crate::model::Token>, usize)> = None;
-        for &l in langs {
-            let t = self.asr.full(x, l, beam, serial_dec);
-            let sc = if t.is_empty() { -1e9 } else { t.iter().map(|k| k.logp).sum::<f32>() / t.len() as f32 };
-            if best.as_ref().is_none_or(|b| sc > b.0) {
-                best = Some((sc, t, l));
-            }
-        }
-        let (_, t, l) = best.unwrap();
-        let l = if t.is_empty() { None } else { Some(l) };
-        (t, l)
+        best_decode(langs, preference, |l| self.asr.full(x, l, beam, serial_dec))
     }
 
     /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
     /// without the head or for a turn too short to decode.
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
         self.asr.full_head(turn, lang).1
+    }
+}
+
+/// Compare mean token log-probabilities, with a bonus for the preferred language only if it wrote something.
+fn best_decode(
+    langs: &[usize], preference: Option<LanguagePreference>, mut decode: impl FnMut(usize) -> Vec<Token>,
+) -> (Vec<Token>, Option<usize>) {
+    let mut best: Option<(f32, Vec<Token>, usize)> = None;
+    for &l in langs {
+        let t = decode(l);
+        if t.is_empty() {
+            continue;
+        }
+        let bonus = preference.filter(|p| p.lang == l).map_or(0.0, |p| p.score_bonus);
+        let sc = t.iter().map(|k| k.logp).sum::<f32>() / t.len() as f32 + bonus;
+        if best.as_ref().is_none_or(|b| sc > b.0) {
+            best = Some((sc, t, l));
+        }
+    }
+    best.map_or_else(|| (Vec::new(), None), |(_, t, l)| (t, Some(l)))
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::{LanguagePreference, Token, best_decode};
+
+    fn winner(scores: &[Option<f32>], preference: Option<LanguagePreference>) -> Option<usize> {
+        let langs: Vec<usize> = (0..scores.len()).collect();
+        best_decode(&langs, preference, |l| {
+            scores[l].map_or_else(Vec::new, |logp| vec![Token { id: l as u32, frame: 0, logp }])
+        }).1
+    }
+
+    const PREFER_SECOND: Option<LanguagePreference> = Some(LanguagePreference { lang: 1, score_bonus: 0.05 });
+
+    #[test]
+    fn no_preference_keeps_the_highest_raw_score_and_model_order_on_ties() {
+        assert_eq!(winner(&[Some(-0.4), Some(-0.37), Some(-0.36)], None), Some(2));
+        assert_eq!(winner(&[Some(-0.4), Some(-0.4)], None), Some(0));
+    }
+
+    #[test]
+    fn preference_wins_a_close_call_against_every_other_language() {
+        assert_eq!(winner(&[Some(-0.31), Some(-0.34), Some(-0.30)], PREFER_SECOND), Some(1));
+    }
+
+    #[test]
+    fn preference_does_not_override_a_clear_winner() {
+        assert_eq!(winner(&[Some(-0.32), Some(-0.34), Some(-0.20)], PREFER_SECOND), Some(2));
+    }
+
+    #[test]
+    fn preference_cannot_win_with_no_tokens() {
+        assert_eq!(winner(&[Some(-0.3), None, Some(-0.4)], PREFER_SECOND), Some(0));
+        assert_eq!(winner(&[None, None], PREFER_SECOND), None);
     }
 }
 

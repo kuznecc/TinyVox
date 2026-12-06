@@ -19,7 +19,7 @@ use crate::model::Token;
 use crate::compat::F64Ext;
 use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
-use crate::{Event, Models, Options, Word, allowed};
+use crate::{Event, LanguagePreference, Models, Options, Word, allowed};
 
 pub(crate) const SR: i64 = 16000;
 /// 40 ms frames: the unit of all cuts and of the VAD flags.
@@ -47,6 +47,7 @@ pub struct Session<'m> {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     t_start: std::time::Instant,
     langs: Vec<usize>, // places among the model's languages
+    preference: Option<LanguagePreference>,
     lang: usize,
     stream: crate::model::Stream<'m>,
     h0: i64,
@@ -97,6 +98,7 @@ impl<'m> Session<'m> {
             t_start: std::time::Instant::now(),
             opt,
             langs,
+            preference: None,
             lang,
             stream: m.asr.stream(lang),
             h0: 0,
@@ -134,6 +136,15 @@ impl<'m> Session<'m> {
             prev_ends: Vec::new(),
             last_frozen: Vec::new(),
         }
+    }
+
+    /// Give an allowed language a small bonus in mean token log-probability on full-context passes.
+    /// Other languages remain in the running, and the initial streaming language is unchanged.
+    /// An unknown or disallowed code, or a non-positive or non-finite bonus, clears the preference.
+    pub fn prefer_language(&mut self, code: &str, score_bonus: f32) {
+        self.preference = self.m.asr.lang_index(code)
+            .filter(|l| self.langs.contains(l) && score_bonus.is_finite() && score_bonus > 0.0)
+            .map(|lang| LanguagePreference { lang, score_bonus });
     }
 
     /// The current language's code (after `finish`: the one the session ended with).
@@ -342,7 +353,7 @@ impl<'m> Session<'m> {
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
-        let (tk, picked) = self.m.full(&x, &self.langs, beam, true);
+        let (tk, picked) = self.m.full(&x, &self.langs, beam, true, self.preference);
         if let Some(l) = picked.filter(|&l| l != self.lang) {
             // the model picked another language: the stream follows
             self.lang = l;
