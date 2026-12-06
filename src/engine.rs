@@ -10,8 +10,8 @@ const THREADS: usize = 4;
 const BEAM: usize = 4;
 
 pub enum Cmd {
-    /// Load a model (.tzf); `system`: the user's language (BCP 47, e.g. "ru-RU"), see `pick_langs`.
-    Load { model: PathBuf, system: String },
+    /// Load a TinyASR model (.tzf).
+    Load(PathBuf),
     Start(u64),
     Audio(Vec<f32>),
     Stop,
@@ -40,32 +40,19 @@ pub fn start(vad: PathBuf, out: impl Fn(Out) + Send + 'static) -> Sender<Cmd> {
     tx
 }
 
-/// The model knows the system language: only that one. Its English speech still comes out in English, while a
-/// language guess costs a full pass per language and confuses neighbours (en-ru-uk: Russian heard as Ukrainian).
-/// Otherwise all of the model's languages, the recognizer picking per sentence.
-fn pick_langs(m: &Models, system: &str) -> Vec<String> {
-    let base = |c: &str| c.split(['-', '_']).next().unwrap_or(c).to_ascii_lowercase();
-    let langs = m.langs();
-    match langs.iter().find(|l| base(l) == base(system)) {
-        Some(l) => vec![l.to_string()],
-        None => langs.iter().map(|l| l.to_string()).collect(),
-    }
-}
-
-fn load(model: &PathBuf, vad: &[u8], system: &str) -> Result<(Models, Vec<String>), String> {
+fn load(model: &PathBuf, vad: &[u8]) -> Result<Models, String> {
     let t = Instant::now();
     let asr = Mapped::open(model)?;
     let mut m = Models::load(tinyasr::Files { asr: asr.bytes(), vad })?;
     drop(asr);
     m.set_threads(THREADS);
-    let langs = pick_langs(&m, system);
     // Warm-up: starts the worker threads and fills the buffer pool before the first real recording.
-    let mut s = new_session(&m, &langs);
+    let mut s = new_session(&m);
     s.push(&vec![0.0; 16_000]);
     s.finish();
     drop(s);
-    eprintln!("tinyvox: {} ({}) ready in {:?}", model.display(), langs.join(","), t.elapsed());
-    Ok((m, langs))
+    eprintln!("tinyvox: {} ({}) ready in {:?}", model.display(), m.langs().join(","), t.elapsed());
+    Ok(m)
 }
 
 /// A model file mapped read-only: `Models::load` copies what it keeps, so the 30-40 MB of the file never sit on the
@@ -102,14 +89,13 @@ impl Drop for Mapped {
     }
 }
 
-fn new_session<'m>(m: &'m Models, langs: &[String]) -> Session<'m> {
+fn new_session(m: &Models) -> Session<'_> {
     let t0 = Instant::now();
-    let codes: Vec<&str> = langs.iter().map(String::as_str).collect();
+    // No language hints: TinyASR considers all of the model's languages.
     Session::new(
         m,
-        &codes,
+        &[],
         Options {
-            start_lang: langs[0].clone(),
             clock: Some(Box::new(move || t0.elapsed().as_secs_f64())),
             beam: BEAM,
             ..Default::default()
@@ -118,7 +104,7 @@ fn new_session<'m>(m: &'m Models, langs: &[String]) -> Session<'m> {
 }
 
 fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
-    let mut loaded: Option<(Models, Vec<String>)> = None;
+    let mut loaded: Option<Models> = None;
     let mut next: Option<Cmd> = None;
     loop {
         let cmd = match next.take() {
@@ -129,15 +115,15 @@ fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
             },
         };
         match cmd {
-            Cmd::Load { model, system } => {
+            Cmd::Load(model) => {
                 drop(loaded.take()); // free the old model first
-                match load(&model, vad, &system) {
-                    Ok(l) => loaded = Some(l),
+                match load(&model, vad) {
+                    Ok(m) => loaded = Some(m),
                     Err(error) => out(Out::Failed { model, error }),
                 }
             }
             Cmd::Start(id) => match &loaded {
-                Some((m, langs)) => next = record(m, langs, id, rx, out),
+                Some(m) => next = record(m, id, rx, out),
                 None => out(Out::Final { id, text: String::new() }),
             },
             Cmd::Audio(_) | Cmd::Stop | Cmd::Cancel => {}
@@ -146,8 +132,8 @@ fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
 }
 
 /// One recording. Returns a command that ended it early (the main thread cancels before sending those).
-fn record(models: &Models, langs: &[String], id: u64, rx: &Receiver<Cmd>, out: &impl Fn(Out)) -> Option<Cmd> {
-    let mut s = new_session(models, langs);
+fn record(models: &Models, id: u64, rx: &Receiver<Cmd>, out: &impl Fn(Out)) -> Option<Cmd> {
+    let mut s = new_session(models);
     let mut text = Transcript::default();
     let mut pending: Option<Cmd> = None;
     loop {
@@ -180,7 +166,7 @@ fn record(models: &Models, langs: &[String], id: u64, rx: &Receiver<Cmd>, out: &
                 return None;
             }
             Cmd::Cancel => return None,
-            c @ (Cmd::Start(_) | Cmd::Load { .. }) => return Some(c),
+            c @ (Cmd::Start(_) | Cmd::Load(_)) => return Some(c),
         }
     }
 }

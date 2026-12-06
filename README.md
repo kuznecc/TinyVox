@@ -76,7 +76,7 @@ The waveform icon in the menu bar holds everything else:
 
 The list in the app is read live from the TinyASR repository, so new models show up without an update. Word error rates for each language are in the [TinyASR README](https://github.com/dkaraush/tinyasr#models).
 
-**How the language is chosen.** If the model knows your system language, TinyVox recognizes in that language only. It's the fastest option, and English said in between still comes out as English. Otherwise TinyVox lets TinyASR pick among the model's languages on every pass. That's slower: each extra language costs another pass, and close languages can get mixed up. That's why the system language wins when it can.
+**How the language is chosen.** TinyVox uses all languages supported by the selected model, with no preference from macOS. On each full-context re-decode, TinyASR picks the transcript it scores highest. Each additional language costs another pass, and similar languages can still be confused.
 
 ## Offline and private
 
@@ -129,7 +129,6 @@ TinyASR streams a Zipformer2 transducer while you speak. It re-decodes the open 
 - **Apple Silicon only.** Intel Macs aren't supported (macOS is dropping Rosetta).
 - **Not notarized.** The first launch needs "Open Anyway" (see [Install](#install)).
 - **Paste-based.** The rare app that ignores ⌘V won't receive text.
-- **One language per dictation** when your system language is in the model; see [Models and languages](#models-and-languages).
 
 ## License
 

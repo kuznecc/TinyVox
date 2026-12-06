@@ -8,7 +8,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage,
     NSWorkspace, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
 };
-use objc2_foundation::{MainThreadMarker, NSLocale, NSString, NSURL, NSUserDefaults, ns_string};
+use objc2_foundation::{MainThreadMarker, NSString, NSURL, NSUserDefaults, ns_string};
 
 use crate::hotkey::Trigger;
 use crate::models::Entry;
@@ -144,14 +144,12 @@ impl Tray {
         self.rebuild();
     }
 
-    /// Among `names`: the saved model, else one that knows the system language, else the first.
+    /// Among `names`: the saved model, else the first.
     pub fn preferred(names: &[&str]) -> Option<usize> {
         let saved = defaults().stringForKey(ns_string!("model")).map(|s| s.to_string());
-        let lang = base(&system_lang());
         names
             .iter()
             .position(|n| Some(*n) == saved.as_deref())
-            .or_else(|| names.iter().position(|n| n.split('-').any(|c| c == lang)))
             .or((!names.is_empty()).then_some(0))
     }
 
@@ -224,15 +222,6 @@ fn about() {
 /// "en-ru-uk" -> "English · Russian · Ukrainian".
 pub fn title(name: &str) -> String {
     name.split('-').map(lang_name).collect::<Vec<_>>().join(" · ")
-}
-
-fn base(code: &str) -> String {
-    code.split(['-', '_']).next().unwrap_or(code).to_ascii_lowercase()
-}
-
-/// The user's first preferred language, e.g. "ru-RU".
-pub fn system_lang() -> String {
-    NSLocale::preferredLanguages().firstObject().map(|l| l.to_string()).unwrap_or_default()
 }
 
 fn defaults() -> Retained<NSUserDefaults> {

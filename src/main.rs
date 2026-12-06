@@ -273,7 +273,7 @@ impl App {
     fn load(&mut self, name: &str) {
         self.model = Some(name.to_string());
         self.tray.set_model(Some(name));
-        let _ = self.engine.send(Cmd::Load { model: models::path(name), system: tray::system_lang() });
+        let _ = self.engine.send(Cmd::Load(models::path(name)));
     }
 
     fn download(&mut self, e: Entry) {
