@@ -13,5 +13,16 @@ release title is the tag, and the notes list the commits since the previous
 version tag on the first-parent history. Edit the workflow to change the
 format for future releases.
 
+If a tagged build fails before it publishes, the **Release macOS DMG**
+workflow can be run manually from `main` for the same tag. This uses the
+current workflow but builds the exact tagged commit, without moving the tag:
+
+```sh
+gh workflow run release.yml --ref main -f tag=v0.1.4
+```
+
+The runner signs the app with a self-signed identity in a temporary keychain;
+local builds continue to use their existing signing identity.
+
 The DMG is for Apple Silicon only and is not notarized; see the installation
 instructions in the [README](../README.md).

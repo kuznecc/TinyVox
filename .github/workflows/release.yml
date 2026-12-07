@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,6 +18,8 @@ jobs:
   release:
     runs-on: macos-26
     timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     defaults:
       run:
         shell: bash
@@ -19,22 +27,51 @@ jobs:
     steps:
       - name: Check out the tagged commit and release history
         run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git init --quiet
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git fetch --tags origin main
-          git checkout --detach "$GITHUB_SHA"
-          test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "$(git rev-parse HEAD)"
+          git checkout --detach "refs/tags/$RELEASE_TAG"
           git merge-base --is-ancestor HEAD FETCH_HEAD
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$(git rev-parse "${GITHUB_SHA}^{commit}")" = "$(git rev-parse HEAD)"
+          fi
 
-      - name: Test and build the Apple Silicon DMG
+      - name: Test the tagged source on Apple Silicon
         run: |
           test "$(uname -m)" = arm64
-          version=${GITHUB_REF_NAME#v}
+          version=${RELEASE_TAG#v}
           test "$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tinyvox") | .version')" = "$version"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' assets/Info.plist)" = "$version"
           cargo test --locked --target aarch64-apple-darwin
+
+      - name: Build and verify the DMG with non-interactive signing
+        timeout-minutes: 5
+        run: |
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/tinyvox-signing.XXXXXX")
+          keychain="$signing_dir/tinyvox.keychain-db"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -rf "$signing_dir"' EXIT
+          keychain_password=$(openssl rand -hex 32)
+          identity_password=$(openssl rand -hex 32)
+          identity='TinyVox Local Signing'
+          openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$identity" \
+            -addext 'keyUsage=critical,digitalSignature' -addext 'extendedKeyUsage=critical,codeSigning' \
+            -keyout "$signing_dir/key.pem" -out "$signing_dir/cert.pem" 2>/dev/null
+          openssl pkcs12 -export -legacy -inkey "$signing_dir/key.pem" -in "$signing_dir/cert.pem" \
+            -out "$signing_dir/id.p12" -passout "pass:$identity_password" 2>/dev/null \
+            || openssl pkcs12 -export -inkey "$signing_dir/key.pem" -in "$signing_dir/cert.pem" \
+              -out "$signing_dir/id.p12" -passout "pass:$identity_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -l -u -t 600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$signing_dir/id.p12" -k "$keychain" -P "$identity_password" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          # bundle.sh uses this identity if a certificate is already in the search list.
+          security find-certificate -c "$identity" >/dev/null
           scripts/release.sh
           test "$(lipo -archs dist/TinyVox.app/Contents/MacOS/tinyvox)" = arm64
+          codesign --verify --strict dist/TinyVox.app
           hdiutil verify dist/TinyVox.dmg
 
       - name: Write release notes from Git history
@@ -54,6 +91,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/TinyVox.dmg \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+          gh release create "$RELEASE_TAG" dist/TinyVox.dmg \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" --latest
