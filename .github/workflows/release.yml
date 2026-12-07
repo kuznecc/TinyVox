@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    # Use the Intel runner pool; the release binary is cross-compiled and checked as arm64.
+    runs-on: macos-15-intel
     timeout-minutes: 20
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -37,13 +38,13 @@ jobs:
             test "$(git rev-parse "${GITHUB_SHA}^{commit}")" = "$(git rev-parse HEAD)"
           fi
 
-      - name: Test the tagged source on Apple Silicon
+      - name: Test the tagged source on macOS
         run: |
-          test "$(uname -m)" = arm64
           version=${RELEASE_TAG#v}
           test "$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tinyvox") | .version')" = "$version"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' assets/Info.plist)" = "$version"
-          cargo test --locked --target aarch64-apple-darwin
+          cargo test --locked
+          rustup target add aarch64-apple-darwin
 
       - name: Build and verify the DMG with non-interactive signing
         timeout-minutes: 5

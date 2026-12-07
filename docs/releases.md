@@ -7,11 +7,11 @@
    `git push origin v0.1.4`.
 
 [The release workflow](../.github/workflows/release.yml) runs for `vX.Y.Z`
-tags on the history of `main`. It tests and builds `TinyVox.dmg` on a
-GitHub-hosted Apple Silicon Mac and publishes it as the latest release. The
-release title is the tag, and the notes list the commits since the previous
-version tag on the first-parent history. Edit the workflow to change the
-format for future releases.
+tags on the history of `main`. It runs the tests on a GitHub-hosted macOS
+runner, cross-compiles the app for `arm64`, and only publishes `TinyVox.dmg`
+if the binary contains no other architecture. The release title is the tag,
+and the notes list the commits since the previous version tag on the
+first-parent history. Edit the workflow to change the format for future releases.
 
 If a tagged build fails before it publishes, the **Release macOS DMG**
 workflow can be run manually from `main` for the same tag. This uses the
