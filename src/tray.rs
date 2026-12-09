@@ -1,15 +1,18 @@
-//! Menu bar icon and its menu: trigger key, speech model, preferred language, about and quit.
+//! Menu bar icon and its menu: trigger key, microphone, speech model, language settings, about and quit.
 //! The choices persist in NSUserDefaults.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
-use objc2::{MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage,
-    NSWorkspace, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSFont, NSFontAttributeName, NSFontDescriptorSymbolicTraits, NSForegroundColorAttributeName, NSImage,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSWorkspace,
 };
-use objc2_foundation::{MainThreadMarker, NSString, NSURL, NSUserDefaults, ns_string};
+use objc2_foundation::{MainThreadMarker, NSAttributedString, NSDictionary, NSString, NSURL, NSUserDefaults, ns_string};
 
+use crate::audio::{self, Input};
+use crate::engine::LanguageMode;
 use crate::hotkey::Trigger;
 use crate::models::Entry;
 
@@ -24,14 +27,18 @@ pub struct Tray {
     item: Retained<NSStatusItem>,
     hint: Retained<NSMenuItem>,
     key_menu: Retained<NSMenu>,
+    microphone_menu: Retained<NSMenu>,
+    microphones: Vec<Input>,
+    microphone: Option<Input>,
     model_menu: Retained<NSMenu>,
-    language_menu: Retained<NSMenu>,
+    preferred_language_item: Retained<NSMenuItem>,
+    exclusive_language_item: Retained<NSMenuItem>,
     target: Retained<Target>,
     pub models: Vec<Model>,
     current: Option<String>,
     downloading: Option<String>,
     languages: Vec<String>,
-    preferred_language: Option<String>,
+    language: LanguageMode,
 }
 
 define_class!(
@@ -47,7 +54,12 @@ define_class!(
 
         #[unsafe(method(pickLanguage:))]
         fn pick_language(&self, item: &NSMenuItem) {
-            crate::on_pick_language(item.tag() as usize);
+            crate::on_pick_language(item.tag() as usize, false);
+        }
+
+        #[unsafe(method(pickExclusiveLanguage:))]
+        fn pick_exclusive_language(&self, item: &NSMenuItem) {
+            crate::on_pick_language(item.tag() as usize, true);
         }
 
         #[unsafe(method(pickKey:))]
@@ -55,9 +67,24 @@ define_class!(
             crate::on_pick_key(Trigger::ALL[item.tag() as usize]);
         }
 
+        #[unsafe(method(pickMicrophone:))]
+        fn pick_microphone(&self, item: &NSMenuItem) {
+            crate::on_pick_microphone(item.tag() as usize);
+        }
+
         #[unsafe(method(about:))]
         fn about(&self, _item: &NSMenuItem) {
             about();
+        }
+    }
+
+    unsafe impl NSObjectProtocol for Target {}
+
+    unsafe impl NSMenuDelegate for Target {
+        #[allow(non_snake_case)]
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menuNeedsUpdate(&self, _menu: &NSMenu) {
+            crate::on_refresh_microphones();
         }
     }
 );
@@ -79,12 +106,20 @@ impl Tray {
             key_menu.addItem(&choice(mtm, t.title(), i, sel!(pickKey:), &target));
         }
         menu.addItem(&submenu(mtm, "Key", &key_menu));
+        let microphone_menu = NSMenu::new(mtm);
+        microphone_menu.setAutoenablesItems(false);
+        menu.addItem(&submenu(mtm, "Microphone", &microphone_menu));
         let model_menu = NSMenu::new(mtm);
         model_menu.setAutoenablesItems(false);
         menu.addItem(&submenu(mtm, "Model", &model_menu));
-        let language_menu = NSMenu::new(mtm);
-        language_menu.setAutoenablesItems(false);
-        menu.addItem(&submenu(mtm, "Preferred language", &language_menu));
+        let preferred_language_menu = NSMenu::new(mtm);
+        preferred_language_menu.setAutoenablesItems(false);
+        let preferred_language_item = submenu(mtm, "Preferred language", &preferred_language_menu);
+        menu.addItem(&preferred_language_item);
+        let exclusive_language_menu = NSMenu::new(mtm);
+        exclusive_language_menu.setAutoenablesItems(false);
+        let exclusive_language_item = submenu(mtm, "Exclusive Language", &exclusive_language_menu);
+        menu.addItem(&exclusive_language_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&choice(mtm, "About TinyVox", 0, sel!(about:), &target));
         let quit = unsafe {
@@ -99,12 +134,15 @@ impl Tray {
         item.setMenu(Some(&menu));
 
         let models = local.into_iter().map(|name| Model { name, local: true, entry: None }).collect();
-        let tray = Tray {
-            item, hint, key_menu, model_menu, language_menu, target, models,
-            current: None, downloading: None, languages: Vec::new(), preferred_language: None,
+        let mut tray = Tray {
+            item, hint, key_menu, microphone_menu, model_menu, preferred_language_item, exclusive_language_item, target, models,
+            microphones: Vec::new(), microphone: saved_microphone(),
+            current: None, downloading: None, languages: Vec::new(), language: LanguageMode::Auto,
         };
         tray.set_recording(false);
         tray.set_trigger(trigger);
+        tray.refresh_microphones();
+        tray.microphone_menu.setDelegate(Some(ProtocolObject::from_ref(&*tray.target)));
         tray.rebuild();
         tray.rebuild_languages();
         tray
@@ -123,6 +161,56 @@ impl Tray {
         self.hint.setTitle(&NSString::from_str(&format!("Hold {} and speak", t.name())));
         for (i, item) in self.key_menu.itemArray().iter().enumerate() {
             item.setState(if Trigger::ALL[i] == t { NSControlStateValueOn } else { NSControlStateValueOff });
+        }
+    }
+
+    pub fn microphone(&self) -> Option<&cpal::DeviceId> {
+        self.microphone.as_ref().map(|input| &input.id)
+    }
+
+    pub fn pick_microphone(&mut self, i: usize) {
+        self.microphone = if i == 0 {
+            defaults().removeObjectForKey(ns_string!("microphone"));
+            None
+        } else {
+            let Some(input) = self.microphones.get(i - 1) else { return };
+            let preference = serde_json::json!([input.id.to_string(), input.name]);
+            save("microphone", &preference.to_string());
+            Some(input.clone())
+        };
+    }
+
+    pub fn refresh_microphones(&mut self) {
+        match audio::inputs() {
+            Ok(inputs) => self.microphones = inputs,
+            Err(e) => eprintln!("tinyvox: could not list microphones: {e}"),
+        }
+        let mtm = MainThreadMarker::new().unwrap();
+        let menu = &self.microphone_menu;
+        let selected = self.microphone();
+        let missing = missing_microphone(self.microphone.as_ref(), &self.microphones);
+        menu.removeAllItems();
+
+        let system_title = if missing.is_some() { "System (fallback)" } else { "System" };
+        let system = choice(mtm, system_title, 0, sel!(pickMicrophone:), &self.target);
+        if missing.is_some() {
+            style_title(&system, NSFontDescriptorSymbolicTraits::TraitBold, None);
+        } else if selected.is_none() {
+            system.setState(NSControlStateValueOn);
+        }
+        menu.addItem(&system);
+        for (i, input) in self.microphones.iter().enumerate() {
+            let item = choice(mtm, &input.name, i + 1, sel!(pickMicrophone:), &self.target);
+            if Some(&input.id) == selected {
+                item.setState(NSControlStateValueOn);
+            }
+            menu.addItem(&item);
+        }
+        if let Some(input) = missing {
+            let item = label(mtm, &input.name);
+            item.setState(NSControlStateValueOn);
+            style_title(&item, NSFontDescriptorSymbolicTraits::TraitItalic, Some(&NSColor::disabledControlTextColor()));
+            menu.addItem(&item);
         }
     }
 
@@ -154,59 +242,88 @@ impl Tray {
     pub fn set_model(&mut self, name: Option<&str>) {
         self.current = name.map(String::from);
         self.languages.clear();
-        self.preferred_language = name.and_then(|n| {
-            save("model", n);
-            defaults().stringForKey(&NSString::from_str(&language_key(n))).map(|s| s.to_string())
+        self.language = name.map_or(LanguageMode::Auto, |model| {
+            save("model", model);
+            let saved = |exclusive| defaults().stringForKey(&NSString::from_str(&language_key(model, exclusive)));
+            if let Some(code) = saved(true) {
+                LanguageMode::Exclusive(code.to_string())
+            } else if let Some(code) = saved(false) {
+                LanguageMode::Preferred(code.to_string())
+            } else {
+                LanguageMode::Auto
+            }
         });
         self.rebuild();
         self.rebuild_languages();
     }
 
     pub fn set_languages(&mut self, languages: Vec<String>) {
-        self.preferred_language = self.preferred_language.take().filter(|c| languages.contains(c));
+        if let LanguageMode::Preferred(code) | LanguageMode::Exclusive(code) = &self.language
+            && !languages.contains(code)
+        {
+            self.language = LanguageMode::Auto;
+        }
         self.languages = languages;
         self.rebuild_languages();
     }
 
-    pub fn preferred_language(&self) -> Option<&str> {
-        self.preferred_language.as_deref()
+    pub fn language(&self) -> LanguageMode {
+        self.language.clone()
     }
 
-    pub fn pick_language(&mut self, i: usize) {
+    pub fn pick_language(&mut self, i: usize, exclusive: bool) {
         let Some(model) = self.current.as_deref().filter(|_| !self.languages.is_empty()) else { return };
-        let key = language_key(model);
-        self.preferred_language = if i == 0 {
-            defaults().removeObjectForKey(&NSString::from_str(&key));
-            None
+        self.language = if i == 0 && !exclusive {
+            LanguageMode::Auto
         } else {
-            let Some(code) = self.languages.get(i - 1) else { return };
-            save(&key, code);
-            Some(code.clone())
+            let Some(code) = i.checked_sub(1).and_then(|i| self.languages.get(i)) else { return };
+            if exclusive { LanguageMode::Exclusive(code.clone()) } else { LanguageMode::Preferred(code.clone()) }
         };
+        for exclusive in [false, true] {
+            let key = language_key(model, exclusive);
+            if let Some(code) = selected_language(&self.language, exclusive) {
+                save(&key, code);
+            } else {
+                defaults().removeObjectForKey(&NSString::from_str(&key));
+            }
+        }
         self.rebuild_languages();
     }
 
     fn rebuild_languages(&self) {
         let mtm = MainThreadMarker::new().unwrap();
-        let menu = &self.language_menu;
-        menu.removeAllItems();
-        if self.languages.is_empty() {
-            let message = if self.current.is_some() { "Loading model…" } else { "Choose a model first" };
-            menu.addItem(&label(mtm, message));
-            return;
-        }
-
-        let none = choice(mtm, "None", 0, sel!(pickLanguage:), &self.target);
-        if self.preferred_language.is_none() {
-            none.setState(NSControlStateValueOn);
-        }
-        menu.addItem(&none);
-        for (i, code) in self.languages.iter().enumerate() {
-            let item = choice(mtm, &language_title(code), i + 1, sel!(pickLanguage:), &self.target);
-            if self.preferred_language.as_ref() == Some(code) {
-                item.setState(NSControlStateValueOn);
+        for (exclusive, parent, action) in [
+            (false, &self.preferred_language_item, sel!(pickLanguage:)),
+            (true, &self.exclusive_language_item, sel!(pickExclusiveLanguage:)),
+        ] {
+            let selected = selected_language(&self.language, exclusive);
+            let none_selected = !exclusive && matches!(self.language, LanguageMode::Auto);
+            if !self.languages.is_empty() && (selected.is_some() || none_selected) {
+                style_title(parent, NSFontDescriptorSymbolicTraits::TraitBold, None);
+            } else {
+                parent.setAttributedTitle(None);
             }
-            menu.addItem(&item);
+            let menu = parent.submenu().unwrap();
+            menu.removeAllItems();
+            if self.languages.is_empty() {
+                let message = if self.current.is_some() { "Loading model…" } else { "Choose a model first" };
+                menu.addItem(&label(mtm, message));
+                continue;
+            }
+            if !exclusive {
+                let none = choice(mtm, "None", 0, action, &self.target);
+                if none_selected {
+                    none.setState(NSControlStateValueOn);
+                }
+                menu.addItem(&none);
+            }
+            for (i, code) in self.languages.iter().enumerate() {
+                let item = choice(mtm, &language_title(code), i + 1, action, &self.target);
+                if selected == Some(code.as_str()) {
+                    item.setState(NSControlStateValueOn);
+                }
+                menu.addItem(&item);
+            }
         }
     }
 
@@ -297,8 +414,16 @@ fn language_title(code: &str) -> String {
     }
 }
 
-fn language_key(model: &str) -> String {
-    format!("preferred-language.{model}")
+fn language_key(model: &str, exclusive: bool) -> String {
+    let mode = if exclusive { "exclusive" } else { "preferred" };
+    format!("{mode}-language.{model}")
+}
+
+fn selected_language(mode: &LanguageMode, exclusive: bool) -> Option<&str> {
+    match (mode, exclusive) {
+        (LanguageMode::Preferred(code), false) | (LanguageMode::Exclusive(code), true) => Some(code),
+        _ => None,
+    }
 }
 
 fn defaults() -> Retained<NSUserDefaults> {
@@ -308,6 +433,66 @@ fn defaults() -> Retained<NSUserDefaults> {
 fn save(key: &str, value: &str) {
     let v = NSString::from_str(value);
     unsafe { defaults().setObject_forKey(Some(&*v as &AnyObject), &NSString::from_str(key)) };
+}
+
+fn saved_microphone() -> Option<Input> {
+    let saved = defaults().stringForKey(ns_string!("microphone"))?;
+    let [id, name]: [String; 2] = serde_json::from_str(&saved.to_string()).ok()?;
+    Some(Input { id: id.parse().ok()?, name })
+}
+
+fn missing_microphone<'a>(selected: Option<&'a Input>, available: &[Input]) -> Option<&'a Input> {
+    selected.filter(|input| !available.iter().any(|other| other.id == input.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, LanguageMode, missing_microphone, selected_language};
+
+    #[test]
+    fn language_is_selected_in_only_one_menu() {
+        for (mode, preferred, exclusive) in [
+            (LanguageMode::Preferred("uk".into()), Some("uk"), None),
+            (LanguageMode::Exclusive("en".into()), None, Some("en")),
+            (LanguageMode::Auto, None, None),
+        ] {
+            assert_eq!(selected_language(&mode, false), preferred);
+            assert_eq!(selected_language(&mode, true), exclusive);
+        }
+    }
+
+    fn microphone(uid: &str, name: &str) -> Input {
+        Input { id: format!("coreaudio:{uid}").parse().unwrap(), name: name.to_owned() }
+    }
+
+    #[test]
+    fn fallback_keeps_only_the_saved_microphone_when_it_disappears() {
+        let selected = microphone("selected", "USB Microphone");
+        let other = microphone("other", "USB Microphone");
+        assert!(missing_microphone(None, &[]).is_none());
+        assert_eq!(missing_microphone(Some(&selected), &[other]).map(|input| &input.id), Some(&selected.id));
+
+        let reconnected = microphone("selected", "Renamed Microphone");
+        assert!(missing_microphone(Some(&selected), &[reconnected]).is_none());
+    }
+}
+
+fn style_title(item: &NSMenuItem, traits: NSFontDescriptorSymbolicTraits, color: Option<&NSColor>) {
+    let base = NSFont::menuFontOfSize(0.0);
+    let desc = base.fontDescriptor().fontDescriptorWithSymbolicTraits(traits);
+    let font = NSFont::fontWithDescriptor_size(&desc, base.pointSize()).unwrap_or(base);
+    // AppKit expects NSFont and NSColor objects for these attribute keys.
+    let attrs = match color {
+        Some(color) => NSDictionary::from_slices(
+            &[unsafe { NSFontAttributeName }, unsafe { NSForegroundColorAttributeName }],
+            &[&*font as &AnyObject, color],
+        ),
+        None => NSDictionary::from_slices(&[unsafe { NSFontAttributeName }], &[&*font as &AnyObject]),
+    };
+    let title = unsafe {
+        NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &item.title(), Some(&attrs))
+    };
+    item.setAttributedTitle(Some(&title));
 }
 
 fn label(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {

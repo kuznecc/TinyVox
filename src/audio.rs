@@ -1,11 +1,11 @@
-//! Microphone: default input device -> mono 16 kHz -> recognition thread. The stream runs only while recording.
+//! Microphone: selected or system input device -> mono 16 kHz -> recognition thread. The stream runs only while recording.
 
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
+use cpal::{DeviceId, ErrorKind, FromSample, SampleFormat, SizedSample};
 
 use crate::engine::Cmd;
 
@@ -16,22 +16,46 @@ pub fn level() -> f32 {
     f32::from_bits(LEVEL.load(Ordering::Relaxed))
 }
 
+#[derive(Clone)]
+pub struct Input {
+    pub id: DeviceId,
+    pub name: String,
+}
+
+pub fn inputs() -> Result<Vec<Input>, cpal::Error> {
+    let mut inputs: Vec<_> = cpal::default_host()
+        .input_devices()?
+        .filter_map(|dev| Some(Input { id: dev.id().ok()?, name: dev.description().ok()?.name().to_owned() }))
+        .collect();
+    inputs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(inputs)
+}
+
 pub struct Mic {
     _stream: cpal::Stream,
 }
 
 impl Mic {
-    pub fn start(tx: Sender<Cmd>) -> Result<Mic, String> {
-        let dev = cpal::default_host().default_input_device().ok_or("No microphone")?;
-        let cfg = dev.default_input_config().map_err(|e| format!("Microphone: {e}"))?;
-        let stream = match cfg.sample_format() {
-            SampleFormat::F32 => build::<f32>(&dev, &cfg, tx),
-            SampleFormat::I16 => build::<i16>(&dev, &cfg, tx),
-            SampleFormat::I32 => build::<i32>(&dev, &cfg, tx),
-            f => return Err(format!("Microphone: unsupported format {f}")),
-        }
-        .map_err(|e| format!("Microphone: {e}"))?;
-        stream.play().map_err(|e| format!("Microphone: {e}"))?;
+    pub fn start(
+        selected: Option<&DeviceId>, tx: Sender<Cmd>, on_ended: impl Fn() + Clone + Send + 'static,
+    ) -> Result<Mic, String> {
+        let host = cpal::default_host();
+        let error = |e| format!("Microphone: {e}");
+        let preferred = if let Some(id) = selected {
+            host.input_devices().map_err(error)?.find(|dev| dev.id().is_ok_and(|found| &found == id))
+        } else {
+            None
+        };
+        let stream = match preferred.map(|dev| configure(&dev, tx.clone(), on_ended.clone())) {
+            Some(Ok(stream)) => stream,
+            Some(Err(e)) if e.kind() != ErrorKind::DeviceNotAvailable => return Err(error(e)),
+            // Also fall back if the chosen device disappeared before the stream could be built.
+            _ => {
+                let dev = host.default_input_device().ok_or("No microphone")?;
+                configure(&dev, tx, on_ended).map_err(error)?
+            }
+        };
+        stream.play().map_err(error)?;
         Ok(Mic { _stream: stream })
     }
 }
@@ -42,7 +66,19 @@ impl Drop for Mic {
     }
 }
 
-fn build<T>(dev: &cpal::Device, cfg: &cpal::SupportedStreamConfig, tx: Sender<Cmd>) -> Result<cpal::Stream, cpal::Error>
+fn configure(dev: &cpal::Device, tx: Sender<Cmd>, on_ended: impl Fn() + Send + 'static) -> Result<cpal::Stream, cpal::Error> {
+    let cfg = dev.default_input_config()?;
+    match cfg.sample_format() {
+        SampleFormat::F32 => build::<f32>(dev, &cfg, tx, on_ended),
+        SampleFormat::I16 => build::<i16>(dev, &cfg, tx, on_ended),
+        SampleFormat::I32 => build::<i32>(dev, &cfg, tx, on_ended),
+        f => Err(cpal::Error::with_message(ErrorKind::UnsupportedConfig, format!("unsupported format {f}"))),
+    }
+}
+
+fn build<T>(
+    dev: &cpal::Device, cfg: &cpal::SupportedStreamConfig, tx: Sender<Cmd>, on_ended: impl Fn() + Send + 'static,
+) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -62,7 +98,13 @@ where
                 let _ = tx.send(Cmd::Audio(out));
             }
         },
-        |e| eprintln!("tinyvox: mic error: {e}"),
+        move |e| {
+            eprintln!("tinyvox: mic error: {e}");
+            // CoreAudio stops the input stream on disconnect or invalidation. A buffer overrun does not stop it.
+            if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+                on_ended();
+            }
+        },
         None,
     )
 }

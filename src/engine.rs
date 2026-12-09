@@ -11,10 +11,17 @@ const BEAM: usize = 4;
 /// At most about a 5% difference in geometric mean token probability.
 const LANGUAGE_SCORE_BONUS: f32 = 0.05;
 
+#[derive(Clone)]
+pub enum LanguageMode {
+    Auto,
+    Preferred(String),
+    Exclusive(String),
+}
+
 pub enum Cmd {
     /// Load a TinyASR model (.tzf), with a request id for matching the result.
     Load { id: u64, model: PathBuf },
-    Start { id: u64, preferred_language: Option<String> },
+    Start { id: u64, language: LanguageMode },
     Audio(Vec<f32>),
     Stop,
     Cancel,
@@ -23,7 +30,7 @@ pub enum Cmd {
 pub enum Out {
     /// Live text: `stable` (full-context decode), `tail` (newest streaming guess).
     Live { id: u64, stable: String, tail: String },
-    /// Also when a recording could not run (no model loaded): the main thread then just closes it.
+    /// Empty when a recording could not run: the main thread then just closes it.
     Final { id: u64, text: String },
     /// Language codes from the loaded model file, not its name in the catalog.
     Loaded { id: u64, languages: Vec<String> },
@@ -51,7 +58,7 @@ fn load(model: &PathBuf, vad: &[u8]) -> Result<Models, String> {
     drop(asr);
     m.set_threads(THREADS);
     // Warm-up: starts the worker threads and fills the buffer pool before the first real recording.
-    let mut s = new_session(&m);
+    let mut s = new_session(&m, &[]);
     s.push(&vec![0.0; 16_000]);
     s.finish();
     drop(s);
@@ -93,12 +100,11 @@ impl Drop for Mapped {
     }
 }
 
-fn new_session(m: &Models) -> Session<'_> {
+fn new_session<'m>(m: &'m Models, languages: &[&str]) -> Session<'m> {
     let t0 = Instant::now();
-    // Always allow all of the model's languages, even when one gets a score bonus.
     Session::new(
         m,
-        &[],
+        languages,
         Options {
             clock: Some(Box::new(move || t0.elapsed().as_secs_f64())),
             beam: BEAM,
@@ -130,8 +136,8 @@ fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
                     Err(error) => out(Out::Failed { id, model, error }),
                 }
             }
-            Cmd::Start { id, preferred_language } => match &loaded {
-                Some(m) => next = record(m, id, preferred_language.as_deref(), rx, out),
+            Cmd::Start { id, language } => match &loaded {
+                Some(m) => next = record(m, id, &language, rx, out),
                 None => out(Out::Final { id, text: String::new() }),
             },
             Cmd::Audio(_) | Cmd::Stop | Cmd::Cancel => {}
@@ -141,10 +147,21 @@ fn run(vad: &[u8], rx: &Receiver<Cmd>, out: &impl Fn(Out)) {
 
 /// One recording. Returns a command that ended it early (the main thread cancels before sending those).
 fn record(
-    models: &Models, id: u64, preferred_language: Option<&str>, rx: &Receiver<Cmd>, out: &impl Fn(Out),
+    models: &Models, id: u64, language: &LanguageMode, rx: &Receiver<Cmd>, out: &impl Fn(Out),
 ) -> Option<Cmd> {
-    let mut s = new_session(models);
-    if let Some(code) = preferred_language {
+    let mut s = match language {
+        LanguageMode::Exclusive(code) => {
+            // TinyASR falls back to all languages when none of the requested codes are supported.
+            if !models.langs().iter().any(|lang| lang.eq_ignore_ascii_case(code)) {
+                eprintln!("tinyvox: exclusive language {code} is not supported by the loaded model");
+                out(Out::Final { id, text: String::new() });
+                return None;
+            }
+            new_session(models, &[code])
+        }
+        _ => new_session(models, &[]),
+    };
+    if let LanguageMode::Preferred(code) = language {
         s.prefer_language(code, LANGUAGE_SCORE_BONUS);
     }
     let mut text = Transcript::default();

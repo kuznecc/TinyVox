@@ -56,7 +56,13 @@ enum KeyAction {
 }
 
 impl Phase {
-    fn key_action(self, key: Key) -> Option<KeyAction> {
+    fn key_action(self, key: Key, trigger_down: &mut bool) -> Option<KeyAction> {
+        match key {
+            // A stream can stop before the trigger is released. Ignore repeated down events until then.
+            Key::Down if std::mem::replace(trigger_down, true) => return None,
+            Key::Up => *trigger_down = false,
+            _ => {}
+        }
         match (self, key) {
             (Self::Idle, Key::Down) => Some(KeyAction::Arm),
             (Self::Pending(_), Key::Up | Key::Other | Key::Esc) => Some(KeyAction::Cancel),
@@ -69,6 +75,7 @@ impl Phase {
 
 struct App {
     phase: Phase,
+    trigger_down: bool,
     id: u64,
     mic: Option<audio::Mic>,
     engine: Sender<Cmd>,
@@ -98,6 +105,7 @@ fn main() {
     hud::init(mtm);
     let mut a = App {
         phase: Phase::Idle,
+        trigger_down: false,
         id: 0,
         mic: None,
         engine,
@@ -142,7 +150,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 }
 
 fn on_key(key: Key) {
-    with_app(|a| match a.phase.key_action(key) {
+    with_app(|a| match a.phase.key_action(key, &mut a.trigger_down) {
         Some(KeyAction::Arm) => {
             let t0 = Instant::now();
             a.phase = Phase::Pending(t0);
@@ -164,13 +172,37 @@ fn on_key(key: Key) {
 pub fn on_pick_key(t: Trigger) {
     with_app(|a| {
         a.cancel();
+        if Tray::saved_trigger() != t {
+            a.trigger_down = false;
+        }
         hotkey::set_trigger(t);
         a.tray.set_trigger(t);
     });
 }
 
-pub fn on_pick_language(i: usize) {
-    with_app(|a| a.tray.pick_language(i));
+pub fn on_pick_language(i: usize, exclusive: bool) {
+    with_app(|a| a.tray.pick_language(i, exclusive));
+}
+
+pub fn on_pick_microphone(i: usize) {
+    with_app(|a| a.tray.pick_microphone(i));
+}
+
+pub fn on_refresh_microphones() {
+    // AppKit can request an update during menu setup or while another app callback is running.
+    APP.with(|app| {
+        if let Ok(mut app) = app.try_borrow_mut() && let Some(a) = app.as_mut() {
+            a.tray.refresh_microphones();
+        }
+    });
+}
+
+fn on_input_ended(id: u64) {
+    with_app(|a| {
+        if a.id == id && a.phase == Phase::Holding {
+            a.stop();
+        }
+    });
 }
 
 fn on_engine(out: Out) {
@@ -314,11 +346,10 @@ impl App {
             return;
         }
         self.id += 1;
-        let _ = self.engine.send(Cmd::Start {
-            id: self.id,
-            preferred_language: self.tray.preferred_language().map(str::to_owned),
-        });
-        match audio::Mic::start(self.engine.clone()) {
+        let _ = self.engine.send(Cmd::Start { id: self.id, language: self.tray.language() });
+        let id = self.id;
+        let on_ended = move || main_async(move || on_input_ended(id));
+        match audio::Mic::start(self.tray.microphone(), self.engine.clone(), on_ended) {
             Ok(mic) => {
                 self.mic = Some(mic);
                 self.phase = Phase::Holding;
@@ -399,29 +430,42 @@ mod tests {
 
     #[test]
     fn press_arms_and_release_before_start_disarms() {
-        assert_eq!(Phase::Idle.key_action(Key::Down), Some(KeyAction::Arm));
-        assert_eq!(Phase::Pending(Instant::now()).key_action(Key::Up), Some(KeyAction::Cancel));
-        assert_eq!(Phase::Idle.key_action(Key::Up), None);
+        let mut held = false;
+        assert_eq!(Phase::Idle.key_action(Key::Down, &mut held), Some(KeyAction::Arm));
+        assert_eq!(Phase::Pending(Instant::now()).key_action(Key::Up, &mut held), Some(KeyAction::Cancel));
+        assert_eq!(Phase::Idle.key_action(Key::Up, &mut held), None);
     }
 
     #[test]
     fn release_during_recording_always_finishes() {
-        assert_eq!(Phase::Holding.key_action(Key::Up), Some(KeyAction::Stop));
-        assert_eq!(Phase::Holding.key_action(Key::Down), None);
+        let mut held = true;
+        assert_eq!(Phase::Holding.key_action(Key::Down, &mut held), None);
+        assert_eq!(Phase::Holding.key_action(Key::Up, &mut held), Some(KeyAction::Stop));
     }
 
     #[test]
     fn escape_and_other_keys_cancel() {
         for phase in [Phase::Pending(Instant::now()), Phase::Holding] {
-            assert_eq!(phase.key_action(Key::Esc), Some(KeyAction::Cancel));
-            assert_eq!(phase.key_action(Key::Other), Some(KeyAction::Cancel));
+            let mut held = true;
+            assert_eq!(phase.key_action(Key::Esc, &mut held), Some(KeyAction::Cancel));
+            assert_eq!(phase.key_action(Key::Other, &mut held), Some(KeyAction::Cancel));
         }
     }
 
     #[test]
     fn key_events_do_not_interrupt_the_final_pass() {
+        let mut held = true;
         for key in [Key::Down, Key::Up, Key::Esc, Key::Other] {
-            assert_eq!(Phase::Finishing.key_action(key), None);
+            assert_eq!(Phase::Finishing.key_action(key, &mut held), None);
         }
+    }
+
+    #[test]
+    fn ending_a_recording_while_held_requires_release_before_rearming() {
+        let mut held = true;
+        assert_eq!(Phase::Finishing.key_action(Key::Down, &mut held), None);
+        assert_eq!(Phase::Idle.key_action(Key::Down, &mut held), None);
+        assert_eq!(Phase::Idle.key_action(Key::Up, &mut held), None);
+        assert_eq!(Phase::Idle.key_action(Key::Down, &mut held), Some(KeyAction::Arm));
     }
 }
