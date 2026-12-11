@@ -1,4 +1,4 @@
-//! Menu bar icon and its menu: trigger key, microphone, speech model, language settings, about and quit.
+//! Menu bar icon and its menu: trigger key, microphone, speech model, language settings, about, restart and quit.
 //! The choices persist in NSUserDefaults.
 
 use objc2::rc::Retained;
@@ -72,6 +72,20 @@ define_class!(
             crate::on_pick_microphone(item.tag() as usize);
         }
 
+        #[unsafe(method(restart:))]
+        fn restart(&self, _item: &NSMenuItem) {
+            let mtm = self.mtm();
+            match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+                Ok(_) => NSApplication::sharedApplication(mtm).terminate(None),
+                Err(error) => {
+                    let alert = NSAlert::new(mtm);
+                    alert.setMessageText(ns_string!("Could not restart TinyVox"));
+                    alert.setInformativeText(&NSString::from_str(&error.to_string()));
+                    alert.runModal();
+                }
+            }
+        }
+
         #[unsafe(method(about:))]
         fn about(&self, _item: &NSMenuItem) {
             about();
@@ -122,6 +136,7 @@ impl Tray {
         menu.addItem(&exclusive_language_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&choice(mtm, "About TinyVox", 0, sel!(about:), &target));
+        menu.addItem(&choice(mtm, "Restart", 0, sel!(restart:), &target));
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
